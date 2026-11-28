@@ -1,0 +1,6 @@
+streamlit>=1.30
+pypdf>=4.0
+sentence-transformers>=2.2
+faiss-cpu>=1.7.4
+numpy
+ollama>=0.4
