@@ -14,7 +14,7 @@ Question   ─► embedding ─► FAISS top-k cosine search ─► prompt with 
 | `app.py` | Streamlit GUI: upload several PDFs, process them, chat, see the sources behind every answer |
 | `rag_engine.py` | All RAG logic: PDF reading, chunking, embeddings, FAISS index, retrieval, prompt, Ollama call |
 | `ask_cli.py` | The same pipeline from the terminal: `python ask_cli.py file.pdf` |
-| `tests/` | 8 offline tests (fake embedder and fake LLM, so no downloads are needed) |
+| `tests/` | 19 offline tests (fake embedder and fake LLM, so no downloads are needed) |
 
 ## Features
 - Upload **multiple PDFs** at once; already-processed files are skipped
@@ -22,6 +22,9 @@ Question   ─► embedding ─► FAISS top-k cosine search ─► prompt with 
 - Every answer shows its **sources** (file, page, similarity score, text)
 - Says *"Information not available in the uploaded documents"* instead of guessing when nothing relevant is found
 - Clear messages when Ollama is not running or the model is not installed, and a warning for scanned (image-only) PDFs
+- **Answers stream in** as the model writes them, instead of appearing all at once
+- **Save / load the knowledge base** — embeddings are kept on disk, so the same PDFs do not have to be processed again next run
+- **Follow-up questions work** — "and on page 3?" is rewritten into a standalone question before searching, so retrieval still finds the right pages
 
 ## Setup
 ```bash
