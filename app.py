@@ -55,6 +55,9 @@ def Sidebar():
                 "chunk": st.slider("Chunk size (words)", 100, 500, 200, 50),
                 "overlap": st.slider("Chunk overlap (words)", 0, 100, 40, 10),
                 "topk": st.slider("Chunks used per answer", 1, 8, 4),
+                "followups": st.checkbox("Understand follow-up questions", True,
+                                         help="Rewrites a follow-up like 'and on page 3?' into a "
+                                              "standalone question before searching"),
             }
 
         if st.button("📥 Process documents", type="primary", disabled=not Files, use_container_width=True):
@@ -64,6 +67,29 @@ def Sidebar():
             st.subheader("Knowledge base")
             for Name, Count in st.session_state.index.Documents().items():
                 st.write("✅ %s — %d chunks" % (Name, Count))
+
+        st.subheader("💾 Saved knowledge base")
+        Folder = st.text_input("Folder", "saved_index",
+                               help="Keeps the embeddings on disk so the PDFs do not have to be "
+                                    "processed again next time")
+        SaveCol, LoadCol = st.columns(2)
+
+        if SaveCol.button("Save", use_container_width=True,
+                          disabled=st.session_state.index is None):
+            try:
+                rag.SaveIndex(st.session_state.index, Folder)
+                st.success("Saved to '%s'" % Folder)
+            except (ValueError, OSError) as Error:
+                st.error(str(Error))
+
+        if LoadCol.button("Load", use_container_width=True):
+            try:
+                st.session_state.index = rag.LoadIndex(Folder, GetEmbedder(rag.DEFAULT_EMBEDDING_MODEL))
+                st.session_state.processed = set(st.session_state.index.Documents())
+                st.success("Loaded %d chunks" % len(st.session_state.index.chunks))
+                st.rerun()
+            except (FileNotFoundError, ValueError) as Error:
+                st.error(str(Error))
 
         if st.button("🗑️ Clear everything", use_container_width=True):
             st.session_state.index = None
@@ -139,14 +165,24 @@ def Chat(Settings):
         st.markdown(Question)
 
     with st.chat_message("assistant"):
-        with st.spinner("Searching documents and thinking..."):
-            try:
-                Answer, Results = rag.AnswerQuestion(st.session_state.index, Question,
-                                                     Settings["topk"], Settings["llm"])
-            except RuntimeError as Error:
-                Answer, Results = "⚠️ " + str(Error), []
+        Results = []
+        try:
+            with st.spinner("Searching documents..."):
+                SearchQuestion = Question
+                if Settings["followups"] and len(st.session_state.messages) > 1:
+                    SearchQuestion = rag.CondenseQuestion(st.session_state.messages[:-1],
+                                                          Question, Settings["llm"])
+                    if SearchQuestion.strip().lower() != Question.strip().lower():
+                        st.caption("🔎 searched for: %s" % SearchQuestion)
+
+                Stream, Results = rag.AnswerQuestionStream(st.session_state.index, SearchQuestion,
+                                                           Settings["topk"], Settings["llm"])
+            Answer = st.write_stream(Stream)
+        except RuntimeError as Error:
+            Answer = "⚠️ " + str(Error)
+            st.markdown(Answer)
+
         Sources = [{"source": c.source, "page": c.page, "score": s, "text": c.text} for c, s in Results]
-        st.markdown(Answer)
         ShowSources(Sources)
 
     st.session_state.messages.append({"role": "assistant", "content": Answer, "sources": Sources})

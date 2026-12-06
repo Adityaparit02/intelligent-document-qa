@@ -95,3 +95,118 @@ def test_no_relevant_chunks_returns_not_available(monkeypatch):
 
 def test_empty_index_search():
     assert rag.DocumentIndex(FakeEmbedder()).Search("anything") == []
+
+
+# --------------------------------------------------------------------------------------------
+# Saving and loading the index
+# --------------------------------------------------------------------------------------------
+def _built_index():
+    index = rag.DocumentIndex(FakeEmbedder())
+    index.AddChunks([
+        rag.Chunk("Marvellous Infosystems teaches Python and Java", "company.pdf", 1),
+        rag.Chunk("The refund policy allows a full refund within 30 days", "company.pdf", 2),
+    ])
+    return index
+
+
+def test_save_and_load_index_round_trip(tmp_path):
+    folder = str(tmp_path / "saved")
+    rag.SaveIndex(_built_index(), folder)
+
+    loaded = rag.LoadIndex(folder, FakeEmbedder())
+    assert len(loaded.chunks) == 2
+    assert loaded.Documents() == {"company.pdf": 2}
+
+    chunk, score = loaded.Search("what is the refund policy", TopK=1)[0]
+    assert chunk.page == 2 and score > 0
+
+
+def test_save_index_refuses_empty_index(tmp_path):
+    with pytest.raises(ValueError):
+        rag.SaveIndex(rag.DocumentIndex(FakeEmbedder()), str(tmp_path / "empty"))
+
+
+def test_load_index_missing_folder(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        rag.LoadIndex(str(tmp_path / "nothing"), FakeEmbedder())
+
+
+def test_load_index_detects_damaged_pair(tmp_path):
+    import json
+    folder = str(tmp_path / "saved")
+    rag.SaveIndex(_built_index(), folder)
+
+    # drop one chunk but keep both vectors
+    path = os.path.join(folder, "chunks.json")
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data[:1], handle)
+
+    with pytest.raises(ValueError):
+        rag.LoadIndex(folder, FakeEmbedder())
+
+
+# --------------------------------------------------------------------------------------------
+# Streaming answers
+# --------------------------------------------------------------------------------------------
+def test_answer_stream_yields_pieces_and_sources(monkeypatch):
+    monkeypatch.setattr(rag, "AskLLMStream", lambda prompt, model=None: iter(["Refunds ", "take 30 days."]))
+
+    stream, results = rag.AnswerQuestionStream(_built_index(), "refund policy", TopK=2)
+    assert "".join(stream) == "Refunds take 30 days."
+    assert results and results[0][0].page == 2
+
+
+def test_answer_stream_without_matches_refuses(monkeypatch):
+    monkeypatch.setattr(rag, "AskLLMStream", lambda *a, **k: iter(["should not be called"]))
+
+    stream, results = rag.AnswerQuestionStream(_built_index(), "quantum basket weaving",
+                                               TopK=2, MinScore=0.99)
+    assert "".join(stream) == "Information not available in the uploaded documents."
+    assert results == []
+
+
+# --------------------------------------------------------------------------------------------
+# Follow-up questions
+# --------------------------------------------------------------------------------------------
+def test_condense_without_history_returns_question_unchanged():
+    assert rag.CondenseQuestion([], "and on page 3?") == "and on page 3?"
+
+
+def test_condense_rewrites_follow_up(monkeypatch):
+    monkeypatch.setattr(rag, "AskLLM",
+                        lambda prompt, model=None: "What does page 3 say about the refund policy?")
+    history = [{"role": "user", "content": "What is the refund policy?"},
+               {"role": "assistant", "content": "Full refund within 30 days."}]
+    assert rag.CondenseQuestion(history, "and on page 3?") == \
+        "What does page 3 say about the refund policy?"
+
+
+def test_condense_strips_quotes_and_extra_lines(monkeypatch):
+    monkeypatch.setattr(rag, "AskLLM",
+                        lambda prompt, model=None: '"What is the refund window?"\nExplanation: ...')
+    history = [{"role": "user", "content": "refunds?"}]
+    assert rag.CondenseQuestion(history, "how long?") == "What is the refund window?"
+
+
+def test_condense_falls_back_when_llm_fails(monkeypatch):
+    def boom(prompt, model=None):
+        raise RuntimeError("Ollama is not running.")
+    monkeypatch.setattr(rag, "AskLLM", boom)
+
+    history = [{"role": "user", "content": "refunds?"}]
+    assert rag.CondenseQuestion(history, "how long?") == "how long?"
+
+
+def test_condense_uses_only_recent_turns(monkeypatch):
+    seen = {}
+
+    def capture(prompt, model=None):
+        seen["prompt"] = prompt
+        return "standalone question"
+    monkeypatch.setattr(rag, "AskLLM", capture)
+
+    history = [{"role": "user", "content": "very old turn %d" % i} for i in range(20)]
+    rag.CondenseQuestion(history, "and now?", MaxTurns=4)
+    assert seen["prompt"].count("very old turn") == 4

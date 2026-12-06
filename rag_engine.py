@@ -204,3 +204,129 @@ def AnswerQuestion(Index, Question, TopK=4, ModelName=DEFAULT_LLM_MODEL, MinScor
     if not Results:
         return "Information not available in the uploaded documents.", []
     return AskLLM(BuildPrompt(Question, Results), ModelName), Results
+
+
+######################## Improvement 1 : streaming answers ####################################
+#----------------------------------------------------------------------------------------------
+# Function Name : AskLLMStream
+# Description   : Same as AskLLM but yields the answer piece by piece as the model writes it,
+#                 so the GUI can show text immediately instead of waiting for the whole reply.
+# Input         : prompt , model name
+# Output        : generator of text pieces
+#----------------------------------------------------------------------------------------------
+def AskLLMStream(Prompt, ModelName=DEFAULT_LLM_MODEL):
+    try:
+        from ollama import chat
+        for Part in chat(model=ModelName, messages=[{"role": "user", "content": Prompt}],
+                         options={"temperature": 0.1}, stream=True):
+            Piece = Part.message.content
+            if Piece:
+                yield Piece
+    except ConnectionError as Error:
+        raise RuntimeError("Ollama is not running. Start the Ollama app and try again.") from Error
+    except Exception as Error:
+        if "not found" in str(Error).lower():
+            raise RuntimeError("Model '%s' is not installed. Run:  ollama pull %s" % (ModelName, ModelName)) from Error
+        raise RuntimeError("Ollama error: %s" % Error) from Error
+
+
+#----------------------------------------------------------------------------------------------
+# Function Name : AnswerQuestionStream
+# Description   : Same flow as AnswerQuestion, but the answer comes back as a generator.
+# Output        : (generator of text pieces , list of (chunk, score) used as sources)
+#                 When nothing relevant is found the generator yields the fixed refusal line.
+#----------------------------------------------------------------------------------------------
+def AnswerQuestionStream(Index, Question, TopK=4, ModelName=DEFAULT_LLM_MODEL, MinScore=0.2):
+    Results = [r for r in Index.Search(Question, TopK) if r[1] >= MinScore]
+    if not Results:
+        return iter(["Information not available in the uploaded documents."]), []
+    return AskLLMStream(BuildPrompt(Question, Results), ModelName), Results
+
+
+######################## Improvement 2 : follow-up questions ##################################
+CONDENSE_TEMPLATE = """Rewrite the follow-up question as one standalone question that can be
+understood without the conversation. Keep the user's wording where possible.
+Reply with the question only, nothing else.
+
+Conversation so far:
+{history}
+
+Follow-up question: {question}
+
+Standalone question:"""
+
+
+#----------------------------------------------------------------------------------------------
+# Function Name : CondenseQuestion
+# Description   : Retrieval only ever sees one question, so a follow-up like "and on page 3?"
+#                 searches badly - the subject is missing. This rewrites it into a standalone
+#                 question using the recent conversation. Used for SEARCHING only; the user's
+#                 own words are still what the model is asked to answer.
+# Input         : message history (list of {"role","content"}) , question , model name
+# Output        : standalone question (falls back to the original question on any failure)
+#----------------------------------------------------------------------------------------------
+def CondenseQuestion(History, Question, ModelName=DEFAULT_LLM_MODEL, MaxTurns=6):
+    Recent = [M for M in History if M.get("role") in ("user", "assistant")][-MaxTurns:]
+    if not Recent:
+        return Question
+
+    Lines = "\n".join("%s: %s" % (M["role"], M["content"][:300]) for M in Recent)
+    try:
+        Standalone = AskLLM(CONDENSE_TEMPLATE.format(history=Lines, question=Question), ModelName)
+    except RuntimeError:
+        return Question
+
+    Lines = [L.strip().strip('"').strip() for L in Standalone.splitlines() if L.strip()]
+    Standalone = Lines[0] if Lines else ""
+    return Standalone or Question
+
+
+######################## Improvement 3 : saving and loading the index #########################
+#----------------------------------------------------------------------------------------------
+# Function Name : SaveIndex
+# Description   : Writes the FAISS index and the chunks to a folder so the documents do not
+#                 have to be uploaded and embedded again on the next run.
+# Input         : DocumentIndex , folder path
+# Output        : folder path
+#----------------------------------------------------------------------------------------------
+def SaveIndex(Index, Folder="saved_index"):
+    import json
+    import os
+
+    if Index.index is None or not Index.chunks:
+        raise ValueError("There is nothing to save - process some documents first.")
+
+    os.makedirs(Folder, exist_ok=True)
+    faiss.write_index(Index.index, os.path.join(Folder, "vectors.faiss"))
+    with open(os.path.join(Folder, "chunks.json"), "w", encoding="utf-8") as File:
+        json.dump([{"text": c.text, "source": c.source, "page": c.page} for c in Index.chunks],
+                  File, ensure_ascii=False)
+    return Folder
+
+
+#----------------------------------------------------------------------------------------------
+# Function Name : LoadIndex
+# Description   : Rebuilds a DocumentIndex from a folder written by SaveIndex.
+# Input         : folder path , embedding model object
+# Output        : DocumentIndex
+#----------------------------------------------------------------------------------------------
+def LoadIndex(Folder, Embedder):
+    import json
+    import os
+
+    VectorFile = os.path.join(Folder, "vectors.faiss")
+    ChunkFile = os.path.join(Folder, "chunks.json")
+    if not (os.path.exists(VectorFile) and os.path.exists(ChunkFile)):
+        raise FileNotFoundError("No saved index found in '%s'." % Folder)
+
+    with open(ChunkFile, encoding="utf-8") as File:
+        Chunks = [Chunk(d["text"], d["source"], d["page"]) for d in json.load(File)]
+
+    Index = DocumentIndex(Embedder)
+    Index.index = faiss.read_index(VectorFile)
+    Index.chunks = Chunks
+
+    if Index.index.ntotal != len(Chunks):
+        raise ValueError("Saved index is damaged: %d vectors but %d chunks."
+                         % (Index.index.ntotal, len(Chunks)))
+    return Index
